@@ -258,19 +258,25 @@ public class SpringApplication {
 	 * @see #run(Class, String[])
 	 * @see #setSources(Set)
 	 */
+	// 【学习·大纲1】构造器：run 之前就把 SPI 插件装好（此时还没有 ApplicationContext）
 	@SuppressWarnings({ "unchecked", "rawtypes" })
 	public SpringApplication(@Nullable ResourceLoader resourceLoader, Class<?>... primarySources) {
 		this.resourceLoader = resourceLoader;
 		Assert.notNull(primarySources, "'primarySources' must not be null");
+		// 主配置源（通常是 @SpringBootApplication 主类）
 		this.primarySources = new LinkedHashSet<>(Arrays.asList(primarySources));
+		// 根据 classpath 推断 SERVLET / REACTIVE / NONE
 		this.properties.setWebApplicationType(WebApplicationType.deduce());
+		// 以下三类均从 META-INF/spring.factories 加载
 		this.bootstrapRegistryInitializers = new ArrayList<>(
 				getSpringFactoriesInstances(BootstrapRegistryInitializer.class));
 		setInitializers((Collection) getSpringFactoriesInstances(ApplicationContextInitializer.class));
 		setListeners((Collection) getSpringFactoriesInstances(ApplicationListener.class));
+		// 用 StackWalker 回溯调用栈，找到含 main 的类（供 Banner/日志等使用）
 		this.mainApplicationClass = deduceMainApplicationClass();
 	}
 
+	/** 【学习】从调用栈推断 main 所在类 */
 	private @Nullable Class<?> deduceMainApplicationClass() {
 		return StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE)
 			.walk(this::findMainClass)
@@ -289,36 +295,45 @@ public class SpringApplication {
 	 * @param args the application arguments (usually passed from a Java main method)
 	 * @return a running {@link ApplicationContext}
 	 */
+	// 【学习·大纲2】启动脊梁：starting → 环境 → Banner → 建容器 → prepareContext → refresh → started → runners → ready
+	// 自动配置不在本方法显式出现，藏在 refresh → 配置类解析里
 	public ConfigurableApplicationContext run(String... args) {
 		Startup startup = Startup.create();
 		if (this.properties.isRegisterShutdownHook()) {
 			SpringApplication.shutdownHook.enableShutdownHookAddition();
 		}
+		// —— 1) 引导期：尚无 ApplicationContext ——
 		DefaultBootstrapContext bootstrapContext = createBootstrapContext();
 		ConfigurableApplicationContext context = null;
 		configureHeadlessProperty();
+		// 从 spring.factories 加载 SpringApplicationRunListener（典型：EventPublishingRunListener）
 		SpringApplicationRunListeners listeners = getRunListeners(args);
-		listeners.starting(bootstrapContext, this.mainApplicationClass);
+		listeners.starting(bootstrapContext, this.mainApplicationClass); // 广播 ApplicationStartingEvent
 		try {
 			ApplicationArguments applicationArguments = new DefaultApplicationArguments(args);
+			// —— 2) 环境先于容器：读 application.yml / profile 等在此阶段钩子里完成 ——
 			ConfigurableEnvironment environment = prepareEnvironment(listeners, bootstrapContext, applicationArguments);
 			Banner printedBanner = printBanner(environment);
+			// —— 3) 创建空容器并组装（仍未 refresh，几乎无业务 Bean） ——
 			context = createApplicationContext();
 			context.setApplicationStartup(this.applicationStartup);
 			prepareContext(bootstrapContext, context, environment, listeners, applicationArguments, printedBanner);
+			// —— 4) refresh：真正创建 Bean；自动配置 / 条件匹配发生在 Framework 内部 ——
 			refreshContext(context);
 			afterRefresh(context, applicationArguments);
 			Duration timeTakenToStarted = startup.started();
 			if (this.properties.isLogStartupInfo()) {
 				new StartupInfoLogger(this.mainApplicationClass, environment).logStarted(getApplicationLog(), startup);
 			}
+			// —— 5) 已启动：started 事件 → 执行 ApplicationRunner/CommandLineRunner ——
 			listeners.started(context, timeTakenToStarted);
 			callRunners(context, applicationArguments);
 		}
 		catch (Throwable ex) {
-			throw handleRunFailure(context, ex, listeners);
+			throw handleRunFailure(context, ex, listeners); // ExitCode + 失败分析 + close
 		}
 		try {
+			// —— 6) 对外就绪（ApplicationReadyEvent）；runners 已在 ready 之前跑完 ——
 			listeners.ready(context, startup.ready());
 		}
 		catch (Throwable ex) {
@@ -327,23 +342,30 @@ public class SpringApplication {
 		return context;
 	}
 
+	/** 【学习】创建引导上下文，并运行 BootstrapRegistryInitializer（容器之前的早期注册表） */
 	private DefaultBootstrapContext createBootstrapContext() {
 		DefaultBootstrapContext bootstrapContext = new DefaultBootstrapContext();
 		this.bootstrapRegistryInitializers.forEach((initializer) -> initializer.initialize(bootstrapContext));
 		return bootstrapContext;
 	}
 
+	/**
+	 * 【学习·大纲3】准备 Environment（此时还没有 ApplicationContext）。
+	 * application.yml 等不在本方法直接读取，而由 environmentPrepared 监听器链触发（ConfigData）。
+	 */
 	private ConfigurableEnvironment prepareEnvironment(SpringApplicationRunListeners listeners,
 			DefaultBootstrapContext bootstrapContext, ApplicationArguments applicationArguments) {
-		// Create and configure the environment
+		// 按 Web 类型创建 Environment，并挂上命令行 / defaultProperties 等
 		ConfigurableEnvironment environment = getOrCreateEnvironment();
 		configureEnvironment(environment, applicationArguments.getSourceArgs());
 		ConfigurationPropertySources.attach(environment);
+		// ★ 关键钩子：ConfigData / Logging 等 EnvironmentPostProcessor 在此阶段执行
 		listeners.environmentPrepared(bootstrapContext, environment);
 		ApplicationInfoPropertySource.moveToEnd(environment);
 		DefaultPropertiesPropertySource.moveToEnd(environment);
 		Assert.state(!environment.containsProperty("spring.main.environment-prefix"),
 				"Environment prefix cannot be set via properties.");
+		// 把 spring.main.* 绑回本对象属性（banner、懒加载等）
 		bindToSpringApplication(environment);
 		if (!this.isCustomEnvironment) {
 			EnvironmentConverter environmentConverter = new EnvironmentConverter(getClassLoader());
@@ -363,12 +385,16 @@ public class SpringApplication {
 		return (environmentType != null) ? environmentType : ApplicationEnvironment.class;
 	}
 
+	/**
+	 * 【学习·大纲4】refresh 前组装容器：挂 Environment、跑 Initializer、加载主类 BeanDefinition。
+	 * 此时容器已存在但尚未 refresh，业务单例基本还没创建。
+	 */
 	private void prepareContext(DefaultBootstrapContext bootstrapContext, ConfigurableApplicationContext context,
 			ConfigurableEnvironment environment, SpringApplicationRunListeners listeners,
 			ApplicationArguments applicationArguments, @Nullable Banner printedBanner) {
 		context.setEnvironment(environment);
-		postProcessApplicationContext(context);
-		addAotGeneratedInitializerIfNecessary(this.initializers);
+		postProcessApplicationContext(context); // ConversionService / ResourceLoader 等
+		addAotGeneratedInitializerIfNecessary(this.initializers); // 第一遍可读性：AOT 分支可跳过
 		ConfigurableListableBeanFactory beanFactory = context.getBeanFactory();
 		if (beanFactory instanceof AbstractAutowireCapableBeanFactory autowireCapableBeanFactory) {
 			autowireCapableBeanFactory.setAllowCircularReferences(this.properties.isAllowCircularReferences());
@@ -376,14 +402,16 @@ public class SpringApplication {
 				listableBeanFactory.setAllowBeanDefinitionOverriding(this.properties.isAllowBeanDefinitionOverriding());
 			}
 		}
+		// SPI：ApplicationContextInitializer（与 Listener 不同，直接改 Context）
 		applyInitializers(context);
 		listeners.contextPrepared(context);
+		// 引导期对象并入正式容器，并关闭 BootstrapContext
 		bootstrapContext.close(context);
 		if (this.properties.isLogStartupInfo()) {
 			logStartupInfo(context);
 			logStartupProfileInfo(context);
 		}
-		// Add boot specific singleton beans
+		// 注册 Boot 专用单例（参数、Banner）
 		beanFactory.registerSingleton("springApplicationArguments", applicationArguments);
 		if (printedBanner != null) {
 			beanFactory.registerSingleton("springBootBanner", printedBanner);
@@ -396,14 +424,15 @@ public class SpringApplication {
 		}
 		context.addBeanFactoryPostProcessor(new PropertySourceOrderingBeanFactoryPostProcessor(context));
 		if (!AotDetector.useGeneratedArtifacts()) {
-			// Load the sources
+			// 非 AOT：把 primarySources（主类）加载为 BeanDefinition
 			Set<Object> sources = getAllSources();
 			Assert.state(!ObjectUtils.isEmpty(sources), "No sources defined");
 			load(context, sources.toArray(new Object[0]));
 		}
-		listeners.contextLoaded(context);
+		listeners.contextLoaded(context); // 之后才会 refresh
 	}
 
+	/** 【学习】AOT/Native 路径：第一遍可跳过，知道存在即可 */
 	private void addAotGeneratedInitializerIfNecessary(List<ApplicationContextInitializer<?>> initializers) {
 		if (AotDetector.useGeneratedArtifacts()) {
 			List<ApplicationContextInitializer<?>> aotInitializers = new ArrayList<>(
@@ -424,6 +453,10 @@ public class SpringApplication {
 		}
 	}
 
+	/**
+	 * 【学习·大纲5 入口】注册 shutdown hook 后委托 refresh。
+	 * Boot 边界到此为止；Bean 创建 / 自动配置在 Framework 的 refresh() 内完成。
+	 */
 	private void refreshContext(ConfigurableApplicationContext context) {
 		if (this.properties.isRegisterShutdownHook()) {
 			shutdownHook.registerApplicationContext(context);
@@ -436,6 +469,7 @@ public class SpringApplication {
 				System.getProperty(SYSTEM_PROPERTY_JAVA_AWT_HEADLESS, Boolean.toString(this.headless)));
 	}
 
+	/** 【学习】加载 SpringApplicationRunListener（阶段 → 事件的桥） */
 	private SpringApplicationRunListeners getRunListeners(String[] args) {
 		ArgumentResolver argumentResolver = ArgumentResolver.of(SpringApplication.class, this);
 		argumentResolver = argumentResolver.and(String[].class, args);
@@ -454,10 +488,12 @@ public class SpringApplication {
 		return getSpringFactoriesInstances(type, null);
 	}
 
+	/** 【学习】SPI 工厂：读 META-INF/spring.factories 并实例化 */
 	private <T> List<T> getSpringFactoriesInstances(Class<T> type, @Nullable ArgumentResolver argumentResolver) {
 		return SpringFactoriesLoader.forDefaultResourceLocation(getClassLoader()).load(type, argumentResolver);
 	}
 
+	/** 【学习】按 WebApplicationType 创建对应 Environment */
 	private ConfigurableEnvironment getOrCreateEnvironment() {
 		if (this.environment != null) {
 			return this.environment;
@@ -481,6 +517,7 @@ public class SpringApplication {
 	 * @see #configureProfiles(ConfigurableEnvironment, String[])
 	 * @see #configurePropertySources(ConfigurableEnvironment, String[])
 	 */
+	// 【学习】配置 Environment 模板方法：属性源 → profiles
 	protected void configureEnvironment(ConfigurableEnvironment environment, String[] args) {
 		if (this.addConversionService) {
 			environment.setConversionService(new ApplicationConversionService());
@@ -496,6 +533,7 @@ public class SpringApplication {
 	 * @param args arguments passed to the {@code run} method
 	 * @see #configureEnvironment(ConfigurableEnvironment, String[])
 	 */
+	// 【学习】命令行参数通常 addFirst（优先级最高）；defaultProperties 等靠后
 	protected void configurePropertySources(ConfigurableEnvironment environment, String[] args) {
 		MutablePropertySources sources = environment.getPropertySources();
 		if (!CollectionUtils.isEmpty(this.defaultProperties)) {
@@ -512,7 +550,7 @@ public class SpringApplication {
 				sources.replace(name, composite);
 			}
 			else {
-				sources.addFirst(new SimpleCommandLinePropertySource(args));
+				sources.addFirst(new SimpleCommandLinePropertySource(args)); // 最高优先级
 			}
 		}
 		environment.getPropertySources().addLast(new ApplicationInfoPropertySource(this.mainApplicationClass));
@@ -533,6 +571,7 @@ public class SpringApplication {
 	 * Bind the environment to the {@link ApplicationProperties}.
 	 * @param environment the environment to bind
 	 */
+	// 【学习】用 Binder 把 spring.main.* 绑到 ApplicationProperties（反向配置启动器自身）
 	protected void bindToSpringApplication(ConfigurableEnvironment environment) {
 		try {
 			Binder.get(environment).bind("spring.main", Bindable.ofInstance(this.properties));
@@ -542,6 +581,7 @@ public class SpringApplication {
 		}
 	}
 
+	/** 【学习】打印 Banner（策略：Mode.OFF / LOG / 控制台）；可快扫 */
 	private @Nullable Banner printBanner(ConfigurableEnvironment environment) {
 		if (this.properties.getBannerMode(environment) == Banner.Mode.OFF) {
 			return null;
@@ -562,6 +602,7 @@ public class SpringApplication {
 	 * @return the application context (not yet refreshed)
 	 * @see #setApplicationContextFactory(ApplicationContextFactory)
 	 */
+	// 【学习】按 WebApplicationType 策略创建空 Context（尚未 refresh）
 	protected ConfigurableApplicationContext createApplicationContext() {
 		ConfigurableApplicationContext context = this.applicationContextFactory
 			.create(this.properties.getWebApplicationType());
@@ -574,6 +615,7 @@ public class SpringApplication {
 	 * can apply additional processing as required.
 	 * @param context the application context
 	 */
+	// 【学习】refresh 前对 Context 做轻量后处理
 	protected void postProcessApplicationContext(ConfigurableApplicationContext context) {
 		if (this.beanNameGenerator != null) {
 			context.getBeanFactory()
@@ -598,6 +640,7 @@ public class SpringApplication {
 	 * @param context the configured ApplicationContext (not refreshed yet)
 	 * @see ConfigurableApplicationContext#refresh()
 	 */
+	// 【学习】依次执行 ApplicationContextInitializer（直接改 Context，早于 refresh）
 	@SuppressWarnings({ "rawtypes", "unchecked" })
 	protected void applyInitializers(ConfigurableApplicationContext context) {
 		for (ApplicationContextInitializer initializer : getInitializers()) {
@@ -666,6 +709,7 @@ public class SpringApplication {
 	 * @param context the context to load beans into
 	 * @param sources the sources to load
 	 */
+	// 【学习】主源 → BeanDefinition（@SpringBootApplication 主类在此进入容器定义）
 	protected void load(ApplicationContext context, Object[] sources) {
 		if (logger.isDebugEnabled()) {
 			logger.debug("Loading source " + StringUtils.arrayToCommaDelimitedString(sources));
@@ -738,6 +782,7 @@ public class SpringApplication {
 	 * Refresh the underlying {@link ApplicationContext}.
 	 * @param applicationContext the application context to refresh
 	 */
+	// 【学习·大纲5】委托 Framework：Bean 创建 / 自动配置 DeferredImport 都在 refresh() 内，本类不要深挖
 	protected void refresh(ConfigurableApplicationContext applicationContext) {
 		applicationContext.refresh();
 	}
@@ -747,9 +792,14 @@ public class SpringApplication {
 	 * @param context the application context
 	 * @param args the application arguments
 	 */
+	// 【学习】refresh 后钩子（默认空实现，子类可覆写）
 	protected void afterRefresh(ConfigurableApplicationContext context, ApplicationArguments args) {
 	}
 
+	/**
+	 * 【学习·大纲6】启动后钩子：按 Order 调用 ApplicationRunner / CommandLineRunner。
+	 * 时序：listeners.started 之后、listeners.ready 之前。
+	 */
 	private void callRunners(ConfigurableApplicationContext context, ApplicationArguments args) {
 		if (!context.isRunning()) {
 			return;
@@ -789,6 +839,10 @@ public class SpringApplication {
 			.accept((R) runner);
 	}
 
+	/**
+	 * 【学习·大纲7】失败路径：ExitCode → failed 事件 → 失败分析报告 → close 容器。
+	 * 生产级体验：把堆栈变成「描述 + 建议行动」。
+	 */
 	private RuntimeException handleRunFailure(@Nullable ConfigurableApplicationContext context, Throwable exception,
 			@Nullable SpringApplicationRunListeners listeners) {
 		if (exception instanceof AbandonedRunException abandonedRunException) {
@@ -796,13 +850,13 @@ public class SpringApplication {
 		}
 		try {
 			try {
-				handleExitCode(context, exception);
+				handleExitCode(context, exception); // 汇总退出码
 				if (listeners != null) {
-					listeners.failed(context, exception);
+					listeners.failed(context, exception); // ApplicationFailedEvent
 				}
 			}
 			finally {
-				reportFailure(getExceptionReporters(context), exception);
+				reportFailure(getExceptionReporters(context), exception); // FailureAnalyzer 链
 				if (context != null) {
 					context.close();
 					shutdownHook.deregisterFailedApplicationContext(context);
@@ -816,6 +870,7 @@ public class SpringApplication {
 				: new IllegalStateException(exception);
 	}
 
+	/** 【学习】加载 SpringBootExceptionReporter（含 FailureAnalyzers） */
 	private Collection<SpringBootExceptionReporter> getExceptionReporters(
 			@Nullable ConfigurableApplicationContext context) {
 		try {
@@ -828,6 +883,7 @@ public class SpringApplication {
 		}
 	}
 
+	/** 【学习】责任链：第一个成功报告失败分析的 Reporter 即返回 */
 	private void reportFailure(Collection<SpringBootExceptionReporter> exceptionReporters, Throwable failure) {
 		try {
 			for (SpringBootExceptionReporter reporter : exceptionReporters) {
@@ -1339,6 +1395,7 @@ public class SpringApplication {
 	 * @param args the application arguments (usually passed from a Java main method)
 	 * @return the running {@link ApplicationContext}
 	 */
+	// 【学习·大纲8】日常 main 入口：SpringApplication.run(App.class, args)
 	public static ConfigurableApplicationContext run(Class<?> primarySource, String... args) {
 		return run(new Class<?>[] { primarySource }, args);
 	}
@@ -1350,6 +1407,7 @@ public class SpringApplication {
 	 * @param args the application arguments (usually passed from a Java main method)
 	 * @return the running {@link ApplicationContext}
 	 */
+	// 【学习】等价于 new SpringApplication(sources).run(args)
 	public static ConfigurableApplicationContext run(Class<?>[] primarySources, String[] args) {
 		return new SpringApplication(primarySources).run(args);
 	}

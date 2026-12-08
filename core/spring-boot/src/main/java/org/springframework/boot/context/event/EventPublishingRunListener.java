@@ -59,11 +59,13 @@ class EventPublishingRunListener implements SpringApplicationRunListener, Ordere
 		return 0;
 	}
 
+	// 【学习】阶段 starting → ApplicationStartingEvent（尚无容器）
 	@Override
 	public void starting(ConfigurableBootstrapContext bootstrapContext) {
 		multicastInitialEvent(new ApplicationStartingEvent(bootstrapContext, this.application, this.args));
 	}
 
+	// 【学习】阶段 environmentPrepared → ApplicationEnvironmentPreparedEvent（ConfigData/Logging 等监听此事件）
 	@Override
 	public void environmentPrepared(ConfigurableBootstrapContext bootstrapContext,
 			ConfigurableEnvironment environment) {
@@ -71,11 +73,13 @@ class EventPublishingRunListener implements SpringApplicationRunListener, Ordere
 				new ApplicationEnvironmentPreparedEvent(bootstrapContext, this.application, this.args, environment));
 	}
 
+	// 【学习】阶段 contextPrepared → ApplicationContextInitializedEvent（Initializer 已跑完）
 	@Override
 	public void contextPrepared(ConfigurableApplicationContext context) {
 		multicastInitialEvent(new ApplicationContextInitializedEvent(this.application, this.args, context));
 	}
 
+	// 【学习】阶段 contextLoaded → 把 SpringApplication 上的 Listener 挂到 Context，再发 ApplicationPreparedEvent
 	@Override
 	public void contextLoaded(ConfigurableApplicationContext context) {
 		for (ApplicationListener<?> listener : this.application.getListeners()) {
@@ -87,18 +91,21 @@ class EventPublishingRunListener implements SpringApplicationRunListener, Ordere
 		multicastInitialEvent(new ApplicationPreparedEvent(this.application, this.args, context));
 	}
 
+	// 【学习】阶段 started → ApplicationStartedEvent + 存活状态 CORRECT（随后会 callRunners）
 	@Override
 	public void started(ConfigurableApplicationContext context, @Nullable Duration timeTaken) {
 		context.publishEvent(new ApplicationStartedEvent(this.application, this.args, context, timeTaken));
 		AvailabilityChangeEvent.publish(context, LivenessState.CORRECT);
 	}
 
+	// 【学习】阶段 ready → ApplicationReadyEvent + 就绪接流量（runners 已执行完毕）
 	@Override
 	public void ready(ConfigurableApplicationContext context, @Nullable Duration timeTaken) {
 		context.publishEvent(new ApplicationReadyEvent(this.application, this.args, context, timeTaken));
 		AvailabilityChangeEvent.publish(context, ReadinessState.ACCEPTING_TRAFFIC);
 	}
 
+	// 【学习】阶段 failed → ApplicationFailedEvent
 	@Override
 	public void failed(@Nullable ConfigurableApplicationContext context, Throwable exception) {
 		ApplicationFailedEvent event = new ApplicationFailedEvent(this.application, this.args, context, exception);
