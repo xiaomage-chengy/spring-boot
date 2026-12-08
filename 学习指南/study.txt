@@ -1,0 +1,9 @@
+python教程：https://m.runoob.com/python3/
+ai agent教程：https://m.runoob.com/ai-agent/ai-agent-tutorial.html
+知识库(掘金)：https://juejin.cn/backend
+知识库（知乎）：https://www.zhihu.com/hot
+github:https://github.com/
+tomcat官方文档：https://tomcat.apache.org/tomcat-9.0-doc/config/index.html
+springframework官方文档:https://docs.spring.io/spring-framework/reference/overview.html
+rocketmq官方文档:https://rocketmq.apache.org/docs/quickStart/01quickstart/
+dubbo官方文档：https://cn.dubbo.apache.org/en/overview/mannual/java-sdk/tasks/service-discovery/loadbalance/
